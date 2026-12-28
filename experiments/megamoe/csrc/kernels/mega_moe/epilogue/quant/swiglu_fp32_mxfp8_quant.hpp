@@ -78,13 +78,15 @@ __simd_vf__ inline void SwiGluFp32ToMxFp8Row(__ubuf__ bfloat16_t* gateInput, __u
     vector_uint32_t zeroU32;
     asc_duplicate_scalar(zeroU32, 0u);
     vector_int32_t arange;
-    vector_uint32_t highGroup, exponentMask, maxFp8Exp, invBias, nanScale;
+    vector_uint32_t highGroup, exponentMask, maxFp8Exp, invBias, nanScale, oneU32;
     asc_arange(arange, 0);
     asc_add_scalar(highGroup, reinterpret_cast<vector_uint32_t&>(arange), 32u, groupMask);
     asc_duplicate_scalar(exponentMask, 0x7f800000u);
     asc_duplicate_scalar(maxFp8Exp, 0x04000000u);
     asc_duplicate_scalar(invBias, 0x7f000000u);
     asc_duplicate_scalar(nanScale, 0x000000ffu);
+    asc_duplicate_scalar(oneU32, 0x3f800000u);
+    const vector_float oneFp = reinterpret_cast<vector_float&>(oneU32);
 
     for (uint32_t row = 0; row < rows; ++row) {
         vector_float routeWeight;
@@ -107,9 +109,12 @@ __simd_vf__ inline void SwiGluFp32ToMxFp8Row(__ubuf__ bfloat16_t* gateInput, __u
                 asc_min_scalar(gate[pair], gate[pair], clamp, pairMask);
                 asc_min_scalar(up[pair], up[pair], clamp, pairMask);
                 asc_max_scalar(up[pair], up[pair], -clamp, pairMask);
-                asc_exp_sub(value[pair], reinterpret_cast<vector_float&>(zeroU32), gate[pair], pairMask);
+                // Match CANN sigmoid_3510_impl.h + npu_swiglu: sig = 1/(1+exp(-g)), silu = g * sig.
+                asc_mul_scalar(value[pair], gate[pair], -1.0f, pairMask);
+                asc_exp(value[pair], value[pair], pairMask);
                 asc_add_scalar(value[pair], value[pair], 1.0f, pairMask);
-                asc_div(value[pair], gate[pair], value[pair], pairMask);
+                asc_div(value[pair], oneFp, value[pair], pairMask);
+                asc_mul(value[pair], gate[pair], value[pair], pairMask);
                 asc_mul(value[pair], value[pair], up[pair], pairMask);
                 if constexpr (ApplyRouteWeight) asc_mul(value[pair], value[pair], routeWeight, pairMask);
                 QuantizeFp32Pair64Row(output + row * outputStride + col + pair * 64U,
@@ -131,9 +136,11 @@ __simd_vf__ inline void SwiGluFp32ToMxFp8Row(__ubuf__ bfloat16_t* gateInput, __u
             asc_min_scalar(gate, gate, clamp, pairMask);
             asc_min_scalar(up, up, clamp, pairMask);
             asc_max_scalar(up, up, -clamp, pairMask);
-            asc_exp_sub(value, reinterpret_cast<vector_float&>(zeroU32), gate, pairMask);
+            asc_mul_scalar(value, gate, -1.0f, pairMask);
+            asc_exp(value, value, pairMask);
             asc_add_scalar(value, value, 1.0f, pairMask);
-            asc_div(value, gate, value, pairMask);
+            asc_div(value, oneFp, value, pairMask);
+            asc_mul(value, gate, value, pairMask);
             asc_mul(value, value, up, pairMask);
             if constexpr (ApplyRouteWeight) asc_mul(value, value, routeWeight, pairMask);
             QuantizeFp32Pair64Row(output + row * outputStride + col,

@@ -853,22 +853,23 @@ private:
                     AscendC::Reg::Exp(exp, neg, mask);
                     AscendC::Reg::Adds(denom, exp, kOne, mask);
                     AscendC::Reg::Div(sig, oneFp, denom, mask);
-                    AscendC::Reg::Div(silu, gateC, denom, mask);
+                    AscendC::Reg::Mul(silu, gateC, sig, mask);
                     AscendC::Reg::Mul(h, silu, upC, mask);
                     AscendC::Reg::Mul(product, dHpRaw, h, mask);
                     AscendC::Reg::DataCopy(dpOut + sliceOff, product, mask);
                     AscendC::Reg::Mul(hp, h, pFp, mask);
                     AscendC::Reg::DataCopy(hpFp32Out + sliceOff, hp, mask);
 
-                    AscendC::Reg::Mul(dUpFp, dHFp, gateC, mask);
-                    AscendC::Reg::Mul(dUpFp, dUpFp, sig, mask);
-                    AscendC::Reg::Muls(oneMinusS, sig, -kOne, mask);
-                    AscendC::Reg::Adds(oneMinusS, oneMinusS, kOne, mask);
-                    AscendC::Reg::Mul(inner, oneMinusS, gateC, mask);
+                    // Match FP32 SwiGLU reference gradient order:
+                    //   dUp   = dH * silu
+                    //   dGate = ((dH * up) * sig) * (1 + gate * (1 - sig))
+                    AscendC::Reg::Mul(dUpFp, dHFp, silu, mask);
+                    AscendC::Reg::Sub(oneMinusS, oneFp, sig, mask);
+                    AscendC::Reg::Mul(inner, gateC, oneMinusS, mask);
                     AscendC::Reg::Adds(inner, inner, kOne, mask);
-                    AscendC::Reg::Mul(term, inner, sig, mask);
-                    AscendC::Reg::Mul(term, term, upC, mask);
-                    AscendC::Reg::Mul(dGateFp, term, dHFp, mask);
+                    AscendC::Reg::Mul(term, dHFp, upC, mask);
+                    AscendC::Reg::Mul(term, term, sig, mask);
+                    AscendC::Reg::Mul(dGateFp, term, inner, mask);
                     if constexpr (RawGateUp) {
                         AscendC::Reg::RegTensor<float> zero;
                         AscendC::Reg::Duplicate(zero, 0.0F, mask);
@@ -1065,11 +1066,10 @@ private:
                     AscendC::Reg::Exp(exp, neg, mask);
                     AscendC::Reg::Adds(denom, exp, kOne, mask);
                     AscendC::Reg::Div(sig, oneFp, denom, mask);
+                    AscendC::Reg::Mul(silu, gateC, sig, mask);
                     if constexpr (ComputeHp) {
                         AscendC::Reg::RegTensor<float> h, hp;
                         AscendC::Reg::RegTensor<bfloat16_t> result;
-                        // Rebuild H with the forward division. Only the derivatives use sig.
-                        AscendC::Reg::Div(silu, gateC, denom, mask);
                         AscendC::Reg::Mul(h, silu, upC, mask);
                         if constexpr (EmitDp) {
                             AscendC::Reg::RegTensor<float> product;
@@ -1081,19 +1081,16 @@ private:
                         AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(up + offset, result,
                                                                                                    mask);
                     }
-                    // Match CANN SwigluBackwardGroupQuantWithDualAxis: dUp = (dH * gate) * sig.
-                    AscendC::Reg::Mul(dUpFp, dHFp, gateC, mask);
-                    AscendC::Reg::Mul(dUpFp, dUpFp, sig, mask);
-
-                    // Match CANN SwigluBackwardGroupQuantWithDualAxis:
-                    // dGate = (((1 - sig) * gate + 1) * sig * up) * dH.
-                    AscendC::Reg::Muls(oneMinusS, sig, -kOne, mask);
-                    AscendC::Reg::Adds(oneMinusS, oneMinusS, kOne, mask);
-                    AscendC::Reg::Mul(inner, oneMinusS, gateC, mask);
+                    // Match FP32 SwiGLU reference gradient order:
+                    //   dUp   = dH * silu
+                    //   dGate = ((dH * up) * sig) * (1 + gate * (1 - sig))
+                    AscendC::Reg::Mul(dUpFp, dHFp, silu, mask);
+                    AscendC::Reg::Sub(oneMinusS, oneFp, sig, mask);
+                    AscendC::Reg::Mul(inner, gateC, oneMinusS, mask);
                     AscendC::Reg::Adds(inner, inner, kOne, mask);
-                    AscendC::Reg::Mul(term, inner, sig, mask);
-                    AscendC::Reg::Mul(term, term, upC, mask);
-                    AscendC::Reg::Mul(dGateFp, term, dHFp, mask);
+                    AscendC::Reg::Mul(term, dHFp, upC, mask);
+                    AscendC::Reg::Mul(term, term, sig, mask);
+                    AscendC::Reg::Mul(dGateFp, term, inner, mask);
 
                     if constexpr (RawGateUp) {
                         // Test the pre-clamp values before reusing their UB tiles.
@@ -1253,32 +1250,29 @@ private:
                         AscendC::Reg::Exp(exp, neg, mask);
                         AscendC::Reg::Adds(denom, exp, kOne, mask);
                         AscendC::Reg::Div(sig, oneFp, denom, mask);
+                        AscendC::Reg::Mul(silu, gateC, sig, mask);
                         if constexpr (ComputeHp) {
                             AscendC::Reg::RegTensor<float> hp;
                             AscendC::Reg::RegTensor<bfloat16_t> hpBf;
-                            // Multiplying by the rounded reciprocal can change BF16(H * p).
-                            AscendC::Reg::Div(silu, gateC, denom, mask);
                             AscendC::Reg::Mul(hp, silu, upC, mask);
                             AscendC::Reg::Mul(hp, hp, pFp, mask);
                             AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hp, mask);
                             AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
                                 up + offset + part * kPartSize, hpBf, mask);
                         }
-                        // Match CANN SwigluBackwardGroupQuantWithDualAxis: dUp = (dH * gateC) * sig.
-                        AscendC::Reg::Mul(dUpFp, dHFp, gateC, mask);
-                        AscendC::Reg::Mul(dUpFp, dUpFp, sig, mask);
+                        // Match FP32 SwiGLU reference gradient order:
+                        //   dUp   = dH * silu
+                        //   dGate = ((dH * up) * sig) * (1 + gate * (1 - sig))
+                        AscendC::Reg::Mul(dUpFp, dHFp, silu, mask);
                         if (limitEnabled) {
                             AscendC::Reg::Mul(dUpFp, dUpFp, upInd, mask);
                         }
-                        // Match CANN SwigluBackwardGroupQuantWithDualAxis:
-                        // dGate = (((1 - sig) * gateC + 1) * sig * upC) * dH.
-                        AscendC::Reg::Muls(oneMinusS, sig, -kOne, mask);
-                        AscendC::Reg::Adds(oneMinusS, oneMinusS, kOne, mask);
-                        AscendC::Reg::Mul(inner, oneMinusS, gateC, mask);
+                        AscendC::Reg::Sub(oneMinusS, oneFp, sig, mask);
+                        AscendC::Reg::Mul(inner, gateC, oneMinusS, mask);
                         AscendC::Reg::Adds(inner, inner, kOne, mask);
-                        AscendC::Reg::Mul(term, inner, sig, mask);
-                        AscendC::Reg::Mul(term, term, upC, mask);
-                        AscendC::Reg::Mul(dGateFp, term, dHFp, mask);
+                        AscendC::Reg::Mul(term, dHFp, upC, mask);
+                        AscendC::Reg::Mul(term, term, sig, mask);
+                        AscendC::Reg::Mul(dGateFp, term, inner, mask);
                         if (limitEnabled) {
                             AscendC::Reg::Mul(dGateFp, dGateFp, gateInd, mask);
                         }
@@ -1328,8 +1322,8 @@ private:
                 for (uint16_t repeat = 0; repeat < repeatsPerRow; ++repeat) {
                     AscendC::Reg::MaskReg mask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
                     AscendC::Reg::RegTensor<float> oneReg, limitReg, negLimitReg;
+                    AscendC::Reg::Duplicate(oneReg, kOne, mask);
                     if (limitEnabled) {
-                        AscendC::Reg::Duplicate(oneReg, kOne, mask);
                         AscendC::Reg::Muls(limitReg, oneReg, limit, mask);
                         AscendC::Reg::Muls(negLimitReg, oneReg, -limit, mask);
                     }
@@ -1354,7 +1348,7 @@ private:
                         AscendC::Reg::MaskReg mask = AscendC::Reg::UpdateMask<float>(partRemaining);
                         auto gateFp = part == 0 ? gateFp0 : gateFp1;
                         auto upFp = part == 0 ? upFp0 : upFp1;
-                        AscendC::Reg::RegTensor<float> neg, exp, denom, silu, result;
+                        AscendC::Reg::RegTensor<float> neg, exp, denom, sig, silu, result;
                         AscendC::Reg::RegTensor<bfloat16_t> output;
                         // Apply the dsv4 swiglu_limit clamp first so the
                         // recomputed H matches the forward epilogue.
@@ -1367,7 +1361,8 @@ private:
                         AscendC::Reg::Muls(neg, gateFp, -kOne, mask);
                         AscendC::Reg::Exp(exp, neg, mask);
                         AscendC::Reg::Adds(denom, exp, kOne, mask);
-                        AscendC::Reg::Div(silu, gateFp, denom, mask);
+                        AscendC::Reg::Div(sig, oneReg, denom, mask);
+                        AscendC::Reg::Mul(silu, gateFp, sig, mask);
                         AscendC::Reg::Mul(result, silu, upFp, mask);
                         AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(output, result, mask);
                         AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(

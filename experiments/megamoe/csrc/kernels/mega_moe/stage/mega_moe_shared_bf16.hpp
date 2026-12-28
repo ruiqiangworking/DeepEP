@@ -395,6 +395,23 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                 Reg::Muls(t, gf, -1.0f, mask);
                 Reg::Exp(t, t, mask);
                 Reg::Adds(t, t, 1.0f, mask);
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                Reg::Div(sig, one, t, mask);
+                Reg::Mul(silu, gf, sig, mask);
+                Reg::Mul(t, silu, uf, mask);
+                Reg::Cast<bfloat16_t, float, toBF>(tmp, t, mask);
+                Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(z + off, tmp, mask);
+                if constexpr (Backward) {
+                    Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, dy + off);
+                    Reg::Cast<float, bfloat16_t, toFloat>(dh, tmp, mask);
+                    Reg::Mul(gradU, dh, silu, mask);
+                    Reg::Sub(t, one, sig, mask);
+                    Reg::Mul(t, gf, t, mask);
+                    Reg::Adds(t, t, 1.0f, mask);
+                    Reg::Mul(gradG, dh, uf, mask);
+                    Reg::Mul(gradG, gradG, sig, mask);
+                    Reg::Mul(gradG, gradG, t, mask);
+#else
                 if (clipped) {
                     Reg::Adds(uf, uf, 0.0f, mask);
                     if constexpr (Backward) Reg::Div(sig, one, t, mask);
@@ -405,11 +422,7 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                         Reg::Div(silu, gf, t, mask);
                     } else {
                         if constexpr (Backward) Reg::Div<float, &kDivMode>(sig, one, t, mask);
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-                        Reg::Div(silu, gf, t, mask);
-#else
                         Reg::Div<float, &kDivMode>(silu, gf, t, mask);
-#endif
                     }
                 }
                 Reg::Mul(t, silu, uf, mask);
@@ -434,6 +447,7 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                         Reg::Mul(gradG, gradG, sig, mask);
                         Reg::Mul(gradG, gradG, t, mask);
                     }
+#endif
                     if (!packed) {
                         Reg::MaskReg active;
                         Reg::Duplicate(zero, 0.0f, mask);
@@ -586,6 +600,24 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
                 Reg::Adds(t, t, 1.0f, mask);
                 if (clipped) Reg::Adds(uf, uf, 0.0f, mask);
                 Reg::Div(sig, one, t, mask);
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                Reg::Mul(silu, gf, sig, mask);
+                Reg::Mul(t, silu, uf, mask);
+                Reg::Cast<bfloat16_t, float, toBF>(tmp, t, mask);
+                Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(z + off, tmp, mask);
+                Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, dy + off);
+                Reg::Cast<float, bfloat16_t, toFloat>(dh, tmp, mask);
+                // Match FP32 SwiGLU reference gradient order:
+                //   dUp   = dH * silu
+                //   dGate = ((dH * up) * sig) * (1 + gate * (1 - sig))
+                Reg::Mul(gradU, dh, silu, mask);
+                Reg::Sub(t, one, sig, mask);
+                Reg::Mul(t, gf, t, mask);
+                Reg::Adds(t, t, 1.0f, mask);
+                Reg::Mul(gradG, dh, uf, mask);
+                Reg::Mul(gradG, gradG, sig, mask);
+                Reg::Mul(gradG, gradG, t, mask);
+#else
                 Reg::Div(silu, gf, t, mask);
                 Reg::Mul(t, silu, uf, mask);
                 Reg::Cast<bfloat16_t, float, toBF>(tmp, t, mask);
@@ -601,6 +633,7 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
                 Reg::Mul(gradG, t, sig, mask);
                 Reg::Mul(gradG, gradG, uf, mask);
                 Reg::Mul(gradG, gradG, dh, mask);
+#endif
                 if constexpr (!Packed) {
                     Reg::MaskReg active;
                     Reg::Duplicate(zero, 0.0f, mask);
@@ -827,15 +860,16 @@ __aicore__ inline void SharedTokenQuantActivationFp32(const SharedBF16Args& s, u
                 __VEC_SCOPE__
                 {
                     auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
-                    Reg::RegTensor<float> hi, lo;
+                    Reg::RegTensor<float> hi, lo, one;
                     Reg::Duplicate(hi, bound, mask);
                     Reg::Duplicate(lo, -bound, mask);
+                    Reg::Duplicate(one, 1.0f, mask);
                     for (uint16_t r = 0U; r < valid32_16; ++r) {
                         for (uint16_t c = 0U; c < cols16; c += 64U) {
                             const uint32_t inOff = (rBase + uint32_t(r)) * cols + c;
                             const uint32_t outOff = uint32_t(r) * cols + c;
                             Reg::RegTensor<bfloat16_t> tmp;
-                            Reg::RegTensor<float> gf, uf, t, silu, h;
+                            Reg::RegTensor<float> gf, uf, t, sig, silu, h;
                             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, gPtr + inOff);
                             Reg::Cast<float, bfloat16_t, toFloat>(gf, tmp, mask);
                             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, uPtr + inOff);
@@ -846,7 +880,8 @@ __aicore__ inline void SharedTokenQuantActivationFp32(const SharedBF16Args& s, u
                             Reg::Muls(t, gf, -1.0f, mask);
                             Reg::Exp(t, t, mask);
                             Reg::Adds(t, t, 1.0f, mask);
-                            Reg::Div(silu, gf, t, mask);
+                            Reg::Div(sig, one, t, mask);
+                            Reg::Mul(silu, gf, sig, mask);
                             Reg::Mul(h, silu, uf, mask);
                             Reg::DataCopy(fpPtr + outOff, h, mask);
                         }

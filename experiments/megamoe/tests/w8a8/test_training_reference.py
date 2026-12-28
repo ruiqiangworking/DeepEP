@@ -69,11 +69,12 @@ def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype, weight
     inputs = make_inputs(getattr(torch, dtype))
 
     def quant(value):
-        assert value.dtype == torch.bfloat16
+        assert value.dtype in (torch.bfloat16, torch.float32)
         calls.append(value.detach().clone())
         return value, None
 
     def block_quant(value):
+        assert value.dtype == torch.bfloat16
         block_calls.append(tuple(value.shape))
         return *quant(value), None
 
