@@ -2663,7 +2663,12 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
     if (sharedMx) {
         // Token-axis scales can span producers. Feature-axis dX can already consume ready rows.
         MegaMoeImpl::WaitUntilGmFlagAtLeast(dz + (groups - 1) * MegaMoeImpl::INT_CACHELINE, workers);
-        TokenQuantRows(s.activation, s.mxActivationToken.data, s.mxActivationToken.scale, s.f, worker, workers, s.m, 0, 0);
+        if (s.savedGateUp) {
+            TokenQuantRows(s.activation, s.mxActivationToken.data, s.mxActivationToken.scale, s.f, worker, workers,
+                           s.m, 0, 0);
+        } else {
+            MegaMoeSharedBF16::SharedTokenQuantActivationFp32(s, worker, workers);
+        }
         // Release shared dW2 before converting dZ. Idle lanes also publish both stages.
         PublishFlag(SHARED_VECTOR, 0, worker, 1);
         // dW2 only consumes dY and activation. X is needed by dW1, which

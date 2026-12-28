@@ -34,6 +34,9 @@
 #include "quant/mx_quant_compute_scale.hpp"
 #include "quant/mxfp4_quant.hpp"
 #include "quant/mxfp8_quant.hpp"
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+#include "quant/swiglu_fp32_mxfp8_quant.hpp"
+#endif
 
 namespace ActivationQuantMsg {
 using ActMode = MegaMoeImpl::MegaMoeActMode;
@@ -405,6 +408,45 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
         (__ubuf__ uint16_t*)maxExp_.GetPhyAddr(), (__ubuf__ uint16_t*)halfScale_.GetPhyAddr(), tileColumnCount,
         pingpongIdx);
     uint32_t outputRowStrideElements = Ops::Base::CeilAlign(tileColumnCount, static_cast<uint32_t>(ONE_BLK_SIZE));
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+    if constexpr (IsSameType<DataTypeIn, bfloat16_t>::value && IsSameType<DataTypeOut, fp8_e4m3fn_t>::value &&
+                  !IsInterleaved_ &&
+                  (2U * MAX_SINGLE_MN * sizeof(DataTypeIn) +
+                   (TopkWeightsPrefetch ? TileM * INT32_PER_256B * sizeof(float) : 0U) +
+                   MAX_SINGLE_MN + MAX_SINGLE_MN / 32U <= 248U * 1024U)) {
+        if (static_cast<ActMode>(actMode_) == ActMode::SWIGLU && (tileColumnCount % 64U == 0U)) {
+            constexpr auto layout =
+                Detail::BuildActivationMxQuantUbOffsets<DataTypeIn, TileM, TileN, IsInterleaved_>();
+            constexpr uint32_t outOffset =
+                TopkWeightsPrefetch ? (layout.topkWeightOffsetBytes + layout.topkWeightElementCapacity * sizeof(float))
+                                    : (2U * MAX_SINGLE_MN * sizeof(DataTypeIn));
+            constexpr uint32_t scaleOffset = outOffset + MAX_SINGLE_MN;
+            LocalTensor<int8_t> fp32QuantOut{TPosition::VECOUT, outOffset, MAX_SINGLE_MN};
+            LocalTensor<int8_t> fp32QuantScale{TPosition::VECOUT, scaleOffset, MAX_SINGLE_MN / 32U};
+            const float clamp = clampLimit_ > 0.0f ? clampLimit_ : 0x1.fffffep127f;
+            MxQuant::SwiGluFp32ToMxFp8Row<TopkWeightsPrefetch>(
+                ubPointers.firstInput, ubPointers.secondInput,
+                reinterpret_cast<__ubuf__ uint8_t*>(fp32QuantOut.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int16_t*>(fp32QuantScale.GetPhyAddr()),
+                TopkWeightsPrefetch ? reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr()) : nullptr,
+                tileRowCount, tileColumnCount, TileN, outputRowStrideElements, clamp, INT32_PER_256B, WEIGHT_INDEX);
+            if (rawSavePending) {
+                AscendC::WaitFlag<HardEvent::MTE3_V>(SYNC_EVENT_ID5);
+            }
+            SetFlag<HardEvent::V_MTE3>(0);
+            WaitFlag<HardEvent::V_MTE3>(0);
+            StoreQuantOutput(quantOutputGlobal_, fp32QuantOut, tileRowCount, yOffset, intermediateHiddenSize_,
+                             tileColumnCount);
+            StoreQuantScaleCompact(quantScaleGlobal_, fp32QuantScale, tileRowCount, yScaleOffset,
+                                   intermediateHiddenScaleElements_, tileColumnCount);
+            SetFlag<HardEvent::MTE3_V>(0);
+            WaitFlag<HardEvent::MTE3_V>(0);
+            SetFlag<HardEvent::MTE3_S>(0);
+            WaitFlag<HardEvent::MTE3_S>(0);
+            return;
+        }
+    }
+#endif
     if constexpr (TopkWeightsPrefetch && !IsInterleaved_) {
         if (rawSavePending) {
             // Leave Gate/Up [0,128 KiB) and metadata [128,160 KiB) intact.

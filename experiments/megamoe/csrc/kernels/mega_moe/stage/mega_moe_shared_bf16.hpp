@@ -8,6 +8,9 @@
 #include "catlass_gmm/mega_moe_bf16_catlass_impl.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+#include "epilogue/quant/swiglu_fp32_mxfp8_quant.hpp"
+#endif
 #include "stage/mega_moe_shared_saved_gate_up.hpp"
 
 namespace MegaMoeSharedBF16 {
@@ -321,6 +324,39 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
     auto dzu = reinterpret_cast<__ubuf__ bfloat16_t*>(du.GetPhyAddr());
     const float bound = s.limit > 0 ? s.limit : 0x1.fffffep127f;
     const bool clipped = s.limit > 0;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+    if constexpr (!Backward) {
+        if (s.mxActivation.data && (stop - begin) % 64U == 0U) {
+            constexpr uint32_t kFp32OutOff = 2U * planeBytes;
+            constexpr uint32_t kFp32ScaleOff = kFp32OutOff + block;
+            LocalTensor<int8_t> qOut{TPosition::VECOUT, kFp32OutOff, block};
+            LocalTensor<int8_t> qScale{TPosition::VECOUT, kFp32ScaleOff, block / 32U};
+            GlobalTensor<int8_t> gmData, gmScale;
+            gmData.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(s.mxActivation.data));
+            gmScale.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(s.mxActivation.scale));
+            gmData.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+            gmScale.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+            for (uint64_t i = begin + uint64_t(worker) * block; i < stop; i += uint64_t(workers) * block) {
+                const uint32_t count = stop - i < block ? static_cast<uint32_t>(stop - i) : block;
+                MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
+                MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_V, EVENT_ID0>();
+                DataCopy(gate, Plane(s.gateUp)[i], count);
+                DataCopy(up, Plane(s.gateUp)[size + i], count);
+                MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+                if (s.savedGateUp) SavedGateUp(s).Save(gate, up, i, count, s.limit);
+                AscendC::SetCtrlSpr<60, 60>(0);
+                MegaMoeImpl::MxQuant::SwiGluFp32ToMxFp8Row<false>(
+                    g, u, reinterpret_cast<__ubuf__ uint8_t*>(qOut.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ int16_t*>(qScale.GetPhyAddr()), nullptr, 1U, count, count, count, bound);
+                MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE3, EVENT_ID0>();
+                DataCopyPad(gmData[i], qOut, DataCopyExtParams{1, count, 0, 0, 0});
+                DataCopyPad(gmScale[i / 32U], qScale, DataCopyExtParams{1, count / 32U, 0, 0, 0});
+            }
+            PipeBarrier<PIPE_ALL>();
+            return;
+        }
+    }
+#endif
     for (uint64_t i = begin + uint64_t(worker) * block; i < stop; i += uint64_t(workers) * block) {
         const uint32_t count = stop - i < block ? stop - i : block;
         const uint16_t vectors = count / 64;  // F is an aligned BF16 GEMM width.
@@ -589,7 +625,11 @@ __aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s
         if (i + 2U * block < stop) issueLoad(i + 2U * block, slot);
         SetFlag<HardEvent::V_MTE3>(ev);
         WaitFlag<HardEvent::V_MTE3>(ev);
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        if constexpr (Packed) DataCopy(Plane(s.activation)[i], act, count);
+#else
         DataCopy(Plane(s.activation)[i], act, count);
+#endif
         DataCopy(Plane(s.dz)[i], dg, count);
         DataCopy(Plane(s.dz)[size + i], du, count);
         SetFlag<HardEvent::MTE3_V>(ev);
@@ -641,19 +681,36 @@ struct ActivationCursor {
             static_assert(3U * block * 2U <= MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::gateData);
             LocalTensor<bfloat16_t> gate{TPosition::VECIN, 0U, block};
             LocalTensor<bfloat16_t> up{TPosition::VECIN, block * 2U, block};
-            LocalTensor<bfloat16_t> act{TPosition::VECOUT, block * 4U, block};
             auto g = reinterpret_cast<__ubuf__ bfloat16_t*>(gate.GetPhyAddr());
             auto u = reinterpret_cast<__ubuf__ bfloat16_t*>(up.GetPhyAddr());
-            auto z = reinterpret_cast<__ubuf__ bfloat16_t*>(act.GetPhyAddr());
             const float bound = s.limit > 0 ? s.limit : 0x1.fffffep127f;
-            const bool clipped = s.limit > 0;
-            const uint16_t vectors = static_cast<uint16_t>(count / 64U);
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_MTE2, EVENT_ID0>();
             MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
             DataCopy(gate, Plane(s.gateUp)[pos], count);
             DataCopy(up, Plane(s.gateUp)[size + pos], count);
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
             if (!MegaMoeFlexTrain::kOnly && s.savedGateUp) SavedGateUp(s).Save(gate, up, pos, count, s.limit);
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+            LocalTensor<int8_t> qOut{TPosition::VECOUT, block * 4U, block};
+            LocalTensor<int8_t> qScale{TPosition::VECOUT, block * 4U + block, block / 32U};
+            AscendC::SetCtrlSpr<60, 60>(0);
+            MegaMoeImpl::MxQuant::SwiGluFp32ToMxFp8Row<false>(
+                g, u, reinterpret_cast<__ubuf__ uint8_t*>(qOut.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int16_t*>(qScale.GetPhyAddr()), nullptr, 1U, count, count, count, bound);
+            MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE3, EVENT_ID0>();
+            GlobalTensor<int8_t> gmData, gmScale;
+            gmData.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(s.mxActivation.data));
+            gmScale.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(s.mxActivation.scale));
+            gmData.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+            gmScale.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+            DataCopyPad(gmData[pos], qOut, DataCopyExtParams{1, count, 0, 0, 0});
+            DataCopyPad(gmScale[pos / 32U], qScale, DataCopyExtParams{1, count / 32U, 0, 0, 0});
+            MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID0>();
+#else
+            LocalTensor<bfloat16_t> act{TPosition::VECOUT, block * 4U, block};
+            auto z = reinterpret_cast<__ubuf__ bfloat16_t*>(act.GetPhyAddr());
+            const bool clipped = s.limit > 0;
+            const uint16_t vectors = static_cast<uint16_t>(count / 64U);
             __VEC_SCOPE__
             {
                 auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
@@ -690,6 +747,7 @@ struct ActivationCursor {
                                reinterpret_cast<GM_ADDR>(s.mxActivation.scale),
                                static_cast<uint16_t>(count / 256U), 256U, 256U, pos, true);
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID0>();
+#endif
         } else {
             PipeBarrier<PIPE_ALL>();
             Activation<false>(s, static_cast<uint32_t>(pos / 1024U), 1U, pos + count);
@@ -698,6 +756,125 @@ struct ActivationCursor {
         return true;
     }
 };
+
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+// Recompute shared FP32 SwiGLU directly from BF16 s.gateUp and quantize column-axis
+// into s.mxActivationToken without intermediate BF16 rounding.
+__aicore__ inline void SharedTokenQuantActivationFp32(const SharedBF16Args& s, uint32_t worker, uint32_t workers)
+{
+    const uint32_t pad = (s.m + 63U) / 64U * 64U;
+    const uint32_t bands = (s.f + 127U) / 128U;
+    const uint32_t tokenGroups = pad / 64U;
+    const uint32_t totalTasks = bands * tokenGroups;
+    if (worker >= totalTasks) return;
+
+    const float bound = s.limit > 0 ? s.limit : 0x1.fffffep127f;
+    const uint64_t planeElems = uint64_t(s.m) * s.f;
+    GlobalTensor<bfloat16_t> gateGm, upGm;
+    gateGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(s.gateUp));
+    upGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(s.gateUp) + planeElems);
+    gateGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    upGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    GlobalTensor<int8_t> dstDataGm, dstScaleGm;
+    dstDataGm.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(s.mxActivationToken.data));
+    dstScaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(s.mxActivationToken.scale));
+    dstDataGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+    dstScaleGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+
+    LocalTensor<bfloat16_t> gateUb{TPosition::VECIN, 0U, 64U * 128U};
+    LocalTensor<bfloat16_t> upUb{TPosition::VECIN, 16U * 1024U, 64U * 128U};
+    LocalTensor<float> fp32Ub{TPosition::VECCALC, 32U * 1024U, 32U * 128U};
+    LocalTensor<uint16_t> pairedUb{TPosition::VECCALC, 48U * 1024U, 16U * 128U};
+    LocalTensor<int8_t> outDataUb{TPosition::VECOUT, 52U * 1024U, 128U * 32U};
+    LocalTensor<uint8_t> scale0Ub{TPosition::VECCALC, 56U * 1024U, 128U};
+    LocalTensor<uint8_t> scale1Ub{TPosition::VECCALC, 56U * 1024U + 128U, 128U};
+    LocalTensor<uint16_t> pairScratchUb{TPosition::VECCALC, 56U * 1024U + 512U, 128U};
+    LocalTensor<int8_t> paddedScaleUb{TPosition::VECOUT, 60U * 1024U, 128U * 32U};
+
+    auto* gPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(gateUb.GetPhyAddr());
+    auto* uPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(upUb.GetPhyAddr());
+    auto* fpPtr = reinterpret_cast<__ubuf__ float*>(fp32Ub.GetPhyAddr());
+    auto* pairedPtr = reinterpret_cast<__ubuf__ uint16_t*>(pairedUb.GetPhyAddr());
+    auto* dataPtr = reinterpret_cast<__ubuf__ uint8_t*>(outDataUb.GetPhyAddr());
+    auto* s0Ptr = reinterpret_cast<__ubuf__ uint8_t*>(scale0Ub.GetPhyAddr());
+    auto* s1Ptr = reinterpret_cast<__ubuf__ uint8_t*>(scale1Ub.GetPhyAddr());
+    auto* psPtr = reinterpret_cast<__ubuf__ uint16_t*>(pairScratchUb.GetPhyAddr());
+    auto* padScalePtr = reinterpret_cast<__ubuf__ uint16_t*>(paddedScaleUb.GetPhyAddr());
+
+    for (uint32_t task = worker; task < totalTasks; task += workers) {
+        const uint32_t band = task % bands;
+        const uint32_t token = (task / bands) * 64U;
+        const uint32_t feature = band * 128U;
+        const uint32_t cols = s.f - feature < 128U ? s.f - feature : 128U;
+        const uint32_t valid64 = s.m > token ? (s.m - token < 64U ? s.m - token : 64U) : 0U;
+
+        MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
+        if (valid64) {
+            const uint64_t srcOff = uint64_t(token) * s.f + feature;
+            const DataCopyExtParams cp{static_cast<uint16_t>(valid64), cols * 2U, (s.f - cols) * 2U, 0U, 0U};
+            const DataCopyPadExtParams<bfloat16_t> padP{false, 0U, 0U, 0U};
+            DataCopyPad(gateUb, gateGm[srcOff], cp, padP);
+            DataCopyPad(upUb, upGm[srcOff], cp, padP);
+        }
+        MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+
+        for (uint32_t half = 0U; half < 2U; ++half) {
+            const uint32_t rBase = half * 32U;
+            const uint32_t valid32 = valid64 > rBase ? (valid64 - rBase < 32U ? valid64 - rBase : 32U) : 0U;
+            if (valid32) {
+                const uint16_t valid32_16 = static_cast<uint16_t>(valid32);
+                const uint16_t cols16 = static_cast<uint16_t>(cols);
+                __VEC_SCOPE__
+                {
+                    auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+                    Reg::RegTensor<float> hi, lo;
+                    Reg::Duplicate(hi, bound, mask);
+                    Reg::Duplicate(lo, -bound, mask);
+                    for (uint16_t r = 0U; r < valid32_16; ++r) {
+                        for (uint16_t c = 0U; c < cols16; c += 64U) {
+                            const uint32_t inOff = (rBase + uint32_t(r)) * cols + c;
+                            const uint32_t outOff = uint32_t(r) * cols + c;
+                            Reg::RegTensor<bfloat16_t> tmp;
+                            Reg::RegTensor<float> gf, uf, t, silu, h;
+                            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, gPtr + inOff);
+                            Reg::Cast<float, bfloat16_t, toFloat>(gf, tmp, mask);
+                            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, uPtr + inOff);
+                            Reg::Cast<float, bfloat16_t, toFloat>(uf, tmp, mask);
+                            Reg::Min(gf, gf, hi, mask);
+                            Reg::Min(uf, uf, hi, mask);
+                            Reg::Max(uf, uf, lo, mask);
+                            Reg::Muls(t, gf, -1.0f, mask);
+                            Reg::Exp(t, t, mask);
+                            Reg::Adds(t, t, 1.0f, mask);
+                            Reg::Div(silu, gf, t, mask);
+                            Reg::Mul(h, silu, uf, mask);
+                            Reg::DataCopy(fpPtr + outOff, h, mask);
+                        }
+                    }
+                }
+                PipeBarrier<PIPE_V>();
+            }
+            MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_V, EVENT_ID0>();
+            MegaMoeImpl::MxQuant::QuantizeFp32Col32ToMxFp8(fpPtr, pairedPtr, dataPtr, half ? s1Ptr : s0Ptr, valid32,
+                                                            cols);
+            if (half == 1U) {
+                MegaMoeImpl::MxQuant::PackAndExpandColScalePair(padScalePtr, s0Ptr, s1Ptr, psPtr, cols);
+            }
+            MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE3, EVENT_ID0>();
+            const uint64_t dataOff = uint64_t(feature) * pad + token + rBase;
+            DataCopyPad(dstDataGm[dataOff], outDataUb,
+                        DataCopyExtParams{static_cast<uint16_t>(cols), 32U, 0U, pad - 32U, 0U});
+            if (half == 1U) {
+                const uint64_t scaleOff = uint64_t(feature) * (pad / 32U) + token / 32U;
+                DataCopyPad(dstScaleGm[scaleOff], paddedScaleUb,
+                            DataCopyExtParams{static_cast<uint16_t>(cols), 2U, 0U, pad / 32U - 2U, 0U});
+            }
+        }
+        MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_V, EVENT_ID0>();
+    }
+    PipeBarrier<PIPE_ALL>();
+}
+#endif
 
 __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {

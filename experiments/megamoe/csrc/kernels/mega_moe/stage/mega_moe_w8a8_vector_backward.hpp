@@ -49,6 +49,12 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.savedGateUpMode = SaveMode();
     args.topkWeightType = MegaMoeFlexTrain::Fp32Topk(a);
     args.aggressivePipe = aggressivePipe;
+    const uint32_t hpBefore = PadBegin(e);
+    args.hpTokenDataGmAddr = Addr(a.bt + uint64_t(hpBefore) * a.ffn);
+    args.hpTokenScaleGmAddr = Addr(a.sbt + uint64_t(hpBefore / 32U) * a.ffn);
+    args.hpTokenPitch = TokenPitch(e);
+    args.hpTokenLocalRow = localRow;
+    args.hpTokenCol = col;
     swi.Init(args);
     swi.UpdateGlobalAddr(0);
     swi.UpdateNextProblem({0, a.ffn * 2, a.hidden, 0});
@@ -78,6 +84,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
             LoadBFMatrix<false>(first, a.db + offset * 2, batch, cols, a.ffn);
         }
         bool hpCarried = false;
+        swi.SetHpTokenRow(localRow + base);
         swi.template SwiGLUGrad<false>({batch, cols, 0, 0}, {int64_t(offset), 0, 0, 0, 0, 0},
                                        HpTokenConsumer{this, e, localRow + base, col, hpCarried},
                                        groupedLoad ? Addr(a.db + offset * 2) : nullptr);
